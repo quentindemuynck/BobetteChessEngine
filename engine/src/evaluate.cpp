@@ -1,8 +1,10 @@
 #include "engine/evaluate.hpp"
+#include "scoresystems/bonuspoints.hpp"
 #include "scoresystems/piecevalues.hpp"
 #include "scoresystems/pst.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace engine {
 
@@ -16,6 +18,24 @@ namespace engine {
                 mask |= chess::Bitboard::fromSquare(sq);
             }
             return mask;
+        }
+
+        // Every square a single piece of this type/color attacks from `sq`,
+        // given the board's full occupancy (needed for sliders). Used to
+        // build up "every square this side attacks" for the space-control
+        // bonus, reusing the square each piece already gets popped to in
+        // the main material/PST loop below.
+        chess::Bitboard pieceAttacks(int pieceType, chess::Color color, int sq, chess::Bitboard occ) {
+            chess::Square square(sq);
+            switch (pieceType) {
+            case 0: return chess::attacks::pawn(color, square);
+            case 1: return chess::attacks::knight(square);
+            case 2: return chess::attacks::bishop(square, occ);
+            case 3: return chess::attacks::rook(square, occ);
+            case 4: return chess::attacks::queen(square, occ);
+            case 5: return chess::attacks::king(square);
+            default: return chess::Bitboard{};
+            }
         }
     } // namespace
 
@@ -48,6 +68,13 @@ namespace engine {
         // ahead and who has almost nothing left to defend with.
         int sideMaterial[2] = { 0, 0 };
 
+        // Every square each side attacks, at all — built up as each piece
+        // is visited below. Feeds the safe-space-control bonus after the
+        // loop (needs both sides' attacks to know what's actually
+        // contested, not just what one side can reach).
+        chess::Bitboard attacksByColor[2];
+        const chess::Bitboard occAll = board.occ();
+
         for (chess::Color color : {chess::Color::WHITE, chess::Color::BLACK}) {
             int sign = (color == engineSide) ? 1 : -1;
 
@@ -72,6 +99,7 @@ namespace engine {
                     int sq = bb.pop();
                     int idx = color == chess::Color::WHITE ? sq : sq ^ 56;
                     material += sign * engine::piecevalues::PieceValue[type];
+                    attacksByColor[static_cast<int>(color)] |= pieceAttacks(pt, color, sq, occAll);
 
                     if (pt == 5) {
                         // King: taper between the middlegame table (hide on
@@ -118,6 +146,31 @@ namespace engine {
                 }
             }
 
+            // Pawn storm: once this side has actually castled, pushing the
+            // pawns in front of its own king only opens it up — but pawns
+            // on the OTHER wing are safe to push, since that's not where
+            // the king lives. Advancing them gains space and can open
+            // lines against the enemy king without touching your own
+            // shield. Gated on having castled so this doesn't reward
+            // random pawn pushes before the king has committed to a side.
+            if (hasCastled(workingBoard, color)) {
+                const int kingFile = board.kingSq(color).index() % 8;
+                const bool kingOnKingside = kingFile >= 4;
+
+                chess::Bitboard stormPawns = pawns;
+                while (stormPawns) {
+                    int sq = stormPawns.pop();
+                    const int file = sq % 8;
+                    if ((file >= 4) == kingOnKingside) continue; // same side as the king: that's the shield, skip it
+
+                    const int rank = sq / 8;
+                    const int advancement = color == chess::Color::WHITE ? rank - 1 : 6 - rank;
+                    if (advancement > 0) {
+                        bonus += sign * bonuspoints::PAWN_STORM_PER_RANK * advancement;
+                    }
+                }
+            }
+
             chess::Bitboard rooks = board.pieces(chess::PieceType::ROOK, color);
 
             for (int f = 0; f < 8; ++f) {
@@ -144,6 +197,57 @@ namespace engine {
                         bonus += sign * bonuspoints::CONNECTED_ROOKS * (rooksOnRank - 1);
                     }
                 }
+            }
+        }
+
+        // Safe space control + safe threats on higher-value pieces.
+        for (chess::Color color : {chess::Color::WHITE, chess::Color::BLACK}) {
+            const int sign = (color == engineSide) ? 1 : -1;
+            const chess::Color opponent = ~color;
+
+            // Space: squares in the opponent's half that we attack and they
+            // don't contest back at all — real influence over enemy
+            // territory, without needing to occupy it or risk anything.
+            constexpr std::uint64_t kRanks5to8 = 0xFFFFFFFF00000000ULL;
+            const chess::Bitboard enemyHalf = color == chess::Color::WHITE
+                                                   ? chess::Bitboard(kRanks5to8)
+                                                   : chess::Bitboard(~kRanks5to8);
+            const chess::Bitboard safeSpace = attacksByColor[static_cast<int>(color)] & enemyHalf &
+                                               ~attacksByColor[static_cast<int>(opponent)];
+            bonus += sign * bonuspoints::SPACE_CONTROL * safeSpace.count();
+
+            // Threats: an enemy piece worth more than the cheapest of our
+            // pieces attacking it, where they don't have at least as many
+            // defenders on that square as we have attackers — a simplified
+            // stand-in for a full exchange evaluation, not a complete one,
+            // but enough to reward setting up a threat that would actually
+            // stick rather than just touching something defended.
+            chess::Bitboard enemyPieces = board.us(opponent) & ~board.pieces(chess::PieceType::KING, opponent);
+            while (enemyPieces) {
+                const int sq = enemyPieces.pop();
+                const chess::Square square(sq);
+                const chess::PieceType enemyType = board.at<chess::PieceType>(square);
+                const int enemyValue = piecevalues::PieceValue[enemyType];
+
+                const chess::Bitboard myAttackers = chess::attacks::attackers(board, color, square);
+                if (myAttackers.empty()) continue;
+
+                int cheapestAttackerValue = std::numeric_limits<int>::max();
+                chess::Bitboard tmp = myAttackers;
+                while (tmp) {
+                    const int attackerSq = tmp.pop();
+                    const int attackerValue =
+                        piecevalues::PieceValue[board.at<chess::PieceType>(chess::Square(attackerSq))];
+                    cheapestAttackerValue = std::min(cheapestAttackerValue, attackerValue);
+                }
+
+                if (cheapestAttackerValue >= enemyValue) continue; // not a "lower piece threatens higher" case
+
+                const chess::Bitboard theirDefenders = chess::attacks::attackers(board, opponent, square);
+                if (static_cast<int>(theirDefenders.count()) > myAttackers.count()) continue; // too well defended
+
+                const int valueDiff = enemyValue - cheapestAttackerValue;
+                bonus += sign * bonuspoints::SAFE_THREAT_PER_PAWN * (valueDiff / 100);
             }
         }
 

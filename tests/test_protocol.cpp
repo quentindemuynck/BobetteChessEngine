@@ -174,13 +174,19 @@ TEST_CASE("resulting FEN: illegal move is refused") {
 
 TEST_CASE("answerPrediction gives a legal successor and refuses mate") {
     std::string error;
-    auto reply = bot::answerPrediction(
+
+    bot::GameTracker tracker1;
+    auto reply = bot::answerPrediction(tracker1,
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "fast", error);
     REQUIRE_MESSAGE(reply.has_value(), error);
     CHECK(reply->find(" b ") != std::string::npos);
 
-    // Fool's mate: white to move, no legal moves.
-    CHECK_FALSE(bot::answerPrediction(
+    // Fool's mate: white to move, no legal moves. Each check below is an
+    // unrelated position, so each gets its own fresh tracker.
+    bot::GameTracker tracker2;
+    CHECK_FALSE(bot::answerPrediction(tracker2,
         "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3", "fast", error));
-    CHECK_FALSE(bot::answerPrediction("not a fen", "fast", error));
+
+    bot::GameTracker tracker3;
+    CHECK_FALSE(bot::answerPrediction(tracker3, "not a fen", "fast", error));
 }

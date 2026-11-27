@@ -23,6 +23,7 @@
 #include <ixwebsocket/IXWebSocket.h>
 
 #include "config.hpp"
+#include "prediction.hpp"
 #include "protocol.hpp"
 
 namespace bot {
@@ -85,6 +86,12 @@ private:
     std::optional<Job> job_;
     bool stopWorker_ = false;
     std::thread worker_;
+
+    // Touched only by worker_ (one job at a time, strictly sequentially), so
+    // it needs no locking of its own. Carries real game history across
+    // predict_move calls — see GameTracker's own comment for why that
+    // matters (repetition detection is otherwise blind to the real game).
+    GameTracker gameTracker_;
 
     // Shutdown
     std::mutex doneMutex_;

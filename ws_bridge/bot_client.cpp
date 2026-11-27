@@ -301,7 +301,7 @@ void BotClient::workerLoop() {
 
         const auto start = std::chrono::steady_clock::now();
         std::string error;
-        const auto reply = answerPrediction(job.fen, job.mode, error);
+        const auto reply = answerPrediction(gameTracker_, job.fen, job.mode, error);
         const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                    std::chrono::steady_clock::now() - start).count();
 

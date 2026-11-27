@@ -20,9 +20,9 @@ namespace engine::pst
         // rank 5
          5,  5, 10, 25, 25, 10,  5,  5,
         // rank 6
-        10, 10, 20, 30, 30, 20, 10, 10,
+        15, 15, 30, 45, 45, 30, 15, 15,
         // rank 7 (about to promote)
-        50, 50, 50, 50, 50, 50, 50, 50,
+        75, 75, 75, 75, 75, 75, 75, 75,
         // rank 8 (never occupied by a pawn, value irrelevant)
          0,  0,  0,  0,  0,  0,  0,  0,
     };
