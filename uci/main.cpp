@@ -1,6 +1,7 @@
 // engine_uci: speaks the UCI protocol over stdin/stdout.
 // Protocol reference: https://www.shredderchess.com/download/div/uci.zip
 
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <sstream>
@@ -13,6 +14,40 @@
 #include "engine/time_manager.hpp"
 
 namespace {
+
+// Prints one UCI "info" line for a depth `findBestMove` just finished —
+// what GUIs use to show live depth/score/nps while the engine is still
+// thinking, and what a Lichess bot's "!eval" chat command reports (without
+// this, there was nothing for either to show: see engine_wrapper.py's
+// get_stats(), which only has whatever "info" lines the engine itself sent).
+void printInfo(int depth, int score, std::chrono::milliseconds elapsed, std::uint64_t nodes,
+               const std::vector<chess::Move>& pv) {
+    std::ostringstream out;
+    out << "info depth " << depth;
+
+    const int magnitude = score < 0 ? -score : score;
+    if (magnitude > engine::kMateScore - 1000) {
+        // Close enough to a mate score to report as one: convert the
+        // remaining plies to the moves-to-mate count UCI expects, keeping
+        // the side (positive = this engine mates, negative = gets mated).
+        const int pliesToMate = engine::kMateScore - magnitude;
+        const int movesToMate = (pliesToMate + 1) / 2;
+        out << " score mate " << (score > 0 ? movesToMate : -movesToMate);
+    } else {
+        out << " score cp " << score;
+    }
+
+    const long long ms = elapsed.count();
+    out << " nodes " << nodes << " time " << ms;
+    if (ms > 0) out << " nps " << (nodes * 1000ULL / static_cast<unsigned long long>(ms));
+
+    if (!pv.empty()) {
+        out << " pv";
+        for (chess::Move m : pv) out << " " << chess::uci::moveToUci(m);
+    }
+
+    std::cout << out.str() << "\n";
+}
 
 engine::TimeLimit parseGo(std::istringstream& tokens) {
     using namespace std::chrono_literals;
@@ -135,7 +170,7 @@ int main() {
             applyPosition(board, tokens);
         } else if (command == "go") {
             engine::TimeLimit limit = parseGo(tokens);
-            chess::Move best = engine::findBestMove(board, limit);
+            chess::Move best = engine::findBestMove(board, limit, nullptr, printInfo);
             std::cout << "bestmove "
                       << (best == chess::Move::NO_MOVE ? "0000" : chess::uci::moveToUci(best))
                       << "\n";

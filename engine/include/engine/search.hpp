@@ -1,11 +1,25 @@
 #pragma once
 
 #include <chess.hpp>
+#include <chrono>
+#include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "engine/time_manager.hpp"
 
 namespace engine {
+
+/// Called once per fully-completed iterative-deepening depth, from whichever
+/// thread's progress `findBestMove` is tracking (thread 0 — not necessarily
+/// the thread whose result ends up being returned, since which thread
+/// reached deepest isn't known until every thread finishes). Good enough for
+/// live progress reporting (UCI `info` lines); not meant to be authoritative.
+/// `score` is from the side-to-move's own perspective, same convention as
+/// `negamax`'s return value. `pv` is the best line found at this depth, this
+/// node's own move first.
+using DepthCallback = std::function<void(int depth, int score, std::chrono::milliseconds elapsed,
+                                          std::uint64_t nodes, const std::vector<chess::Move>& pv)>;
 
 /// Per-root-move diagnostics, for debugging move choice. Add fields here as
 /// you need more visibility (e.g. nodes searched, depth actually reached).
@@ -35,8 +49,13 @@ struct MoveEval {
 /// depth's per-root-move results (score, whether it got cut short, etc.), in
 /// search order.
 ///
+/// If `onDepth` is set, it's called synchronously (from inside this
+/// function, before it returns) once per depth that thread 0 completes —
+/// useful for streaming UCI `info` lines while the search is still running.
+///
 chess::Move findBestMove(const chess::Board& board, const TimeLimit& limit,
-                          std::vector<MoveEval>* debugOut = nullptr);
+                          std::vector<MoveEval>* debugOut = nullptr,
+                          DepthCallback onDepth = nullptr);
 
 /// Diagnostics threaded through recursive negamax/quiescence calls for one
 /// root move.

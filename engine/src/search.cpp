@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <mutex>
@@ -178,6 +179,26 @@ constexpr std::size_t kTTLocks = 4096;   // stripes; a power of two divides kTTS
 std::vector<TTEntry> g_tt(kTTSize);
 std::array<std::mutex, kTTLocks> g_ttLocks;
 
+// Total negamax/quiescence calls across every search thread, since the last
+// reset in findBestMove. Relaxed is enough: this only ever feeds a "nodes"/
+// "nps" figure for UCI `info` lines and chat stats, never a correctness
+// decision, so losing a few increments to a race isn't a real problem.
+std::atomic<std::uint64_t> g_nodes{0};
+
+// steady_clock's own duration period is finer than milliseconds (nanoseconds
+// or similar on every platform this targets), so comparing it directly
+// against a `budget` of milliseconds::max() — what allocateTime() returns
+// for a depth-only or "infinite" search with no clock info at all — forces
+// an implicit conversion of that sentinel into the finer unit, which
+// overflows: budget ends up promoted to a wildly wrong, often negative
+// value, and every time check below would then see "time's up" before the
+// search even starts. Casting the elapsed time down to milliseconds first
+// avoids ever needing to represent milliseconds::max() in a finer unit.
+bool timeUp(std::chrono::steady_clock::time_point start, std::chrono::milliseconds budget) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - start) >= budget;
+}
+
 TTEntry probeTT(std::uint64_t hash) {
     const std::size_t idx = hash % kTTSize;
     std::lock_guard<std::mutex> lock(g_ttLocks[idx % kTTLocks]);
@@ -224,7 +245,7 @@ struct ThreadResult {
 // evaluates every root move each depth, so correctness is unaffected.
 void searchWorker(chess::Board board, chess::Movelist rootMoves, int maxDepth, int threadIndex,
                    std::chrono::steady_clock::time_point start, std::chrono::milliseconds budget,
-                   ThreadResult& result, std::vector<MoveEval>* debugOut) {
+                   ThreadResult& result, std::vector<MoveEval>* debugOut, DepthCallback onDepth) {
     orderMoves(board, rootMoves, 0);
     if (rootMoves.size() > 1) {
         const std::size_t shift = static_cast<std::size_t>(threadIndex) % rootMoves.size();
@@ -233,16 +254,18 @@ void searchWorker(chess::Board board, chess::Movelist rootMoves, int maxDepth, i
 
     chess::Move bestMove = rootMoves.front();
     int depthReached = 0;
+    const bool wantPv = debugOut != nullptr || static_cast<bool>(onDepth);
 
     for (int depth = 1; depth <= maxDepth; ++depth) {
         chess::Move bestMoveThisDepth = rootMoves.front();
         int bestScoreThisDepth{ -kInfinity };
+        std::vector<chess::Move> bestPvThisDepth;
         std::vector<MoveEval> evalsThisDepth;
         bool completed = true;
 
         for (chess::Move move : rootMoves)
         {
-            if (std::chrono::steady_clock::now() - start >= budget) {
+            if (timeUp(start, budget)) {
                 completed = false;
                 break; // no time left to even start this move at this depth
             }
@@ -254,7 +277,7 @@ void searchWorker(chess::Board board, chess::Movelist rootMoves, int maxDepth, i
             // them has to be scored exactly, since bestMoveThisDepth is chosen
             // by comparing these scores directly against each other.
             int moveScore = -negamax(board, depth - 1, 1, -kInfinity, kInfinity, start, budget,
-                                      &diag, debugOut ? &pv : nullptr);
+                                      &diag, wantPv ? &pv : nullptr);
 
             if (debugOut) {
                 // One-ply breakdown of this move alone (no reply considered), for
@@ -263,7 +286,7 @@ void searchWorker(chess::Board board, chess::Movelist rootMoves, int maxDepth, i
                 EvalBreakdown breakdown;
                 evaluate(board, &breakdown);
                 evalsThisDepth.push_back({ move, moveScore, diag.timedOut, -breakdown.material,
-                                           -breakdown.mobility, std::move(pv) });
+                                           -breakdown.mobility, pv });
             }
 
             board.unmakeMove(move);
@@ -279,6 +302,7 @@ void searchWorker(chess::Board board, chess::Movelist rootMoves, int maxDepth, i
             {
                 bestMoveThisDepth = move;
                 bestScoreThisDepth = moveScore;
+                if (onDepth) bestPvThisDepth = std::move(pv);
             }
         }
 
@@ -288,7 +312,17 @@ void searchWorker(chess::Board board, chess::Movelist rootMoves, int maxDepth, i
         depthReached = depth;
         if (debugOut) *debugOut = std::move(evalsThisDepth);
 
-        if (std::chrono::steady_clock::now() - start >= budget) break; // no time for another depth
+        if (onDepth) {
+            std::vector<chess::Move> fullPv;
+            fullPv.reserve(bestPvThisDepth.size() + 1);
+            fullPv.push_back(bestMoveThisDepth);
+            fullPv.insert(fullPv.end(), bestPvThisDepth.begin(), bestPvThisDepth.end());
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            onDepth(depth, bestScoreThisDepth, elapsed, g_nodes.load(std::memory_order_relaxed), fullPv);
+        }
+
+        if (timeUp(start, budget)) break; // no time for another depth
     }
 
     result.bestMove = bestMove;
@@ -298,10 +332,12 @@ void searchWorker(chess::Board board, chess::Movelist rootMoves, int maxDepth, i
 } // namespace
 
 chess::Move findBestMove(const chess::Board& board, const TimeLimit& limit,
-                          std::vector<MoveEval>* debugOut) {
+                          std::vector<MoveEval>* debugOut, DepthCallback onDepth) {
     if (auto bookMove = lookupBookMove(board)) {
         return *bookMove; // known opening position: skip the search entirely
     }
+
+    g_nodes.store(0, std::memory_order_relaxed);
 
     chess::Movelist rootMoves;
     chess::movegen::legalmoves(rootMoves, board);
@@ -332,10 +368,12 @@ chess::Move findBestMove(const chess::Board& board, const TimeLimit& limit,
     threads.reserve(numThreads);
 
     for (int i = 0; i < numThreads; ++i) {
-        // Only one thread's debug trail is kept — it's a diagnostic of
-        // whichever result actually gets used, not of every thread.
+        // Only thread 0's debug trail and progress callback are used — both
+        // are a diagnostic/report of whichever single thread's progress is
+        // being tracked, not of every thread.
         threads.emplace_back(searchWorker, board, rootMoves, maxDepth, i, start, budget,
-                              std::ref(results[i]), i == 0 ? debugOut : nullptr);
+                              std::ref(results[i]), i == 0 ? debugOut : nullptr,
+                              i == 0 ? onDepth : DepthCallback{});
     }
     for (auto& t : threads) t.join();
 
@@ -355,6 +393,8 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
     std::chrono::steady_clock::time_point start, std::chrono::milliseconds budget,
     SearchDiagnostics* diag, std::vector<chess::Move>* pv) {
 
+    g_nodes.fetch_add(1, std::memory_order_relaxed);
+
     // A position reached twice before (counting from wherever this board's
     // own history starts) is treated as a draw immediately, same as most
     // engines do for search purposes — the library's own doc comment on
@@ -370,7 +410,7 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
     if (depth == 0) {
         return quiescence(board, ply, alpha, beta, start, budget, diag);
     }
-    if (std::chrono::steady_clock::now() - start >= budget) {
+    if (timeUp(start, budget)) {
         if (diag) diag->timedOut = true;
         return evaluate(board);
     }
@@ -523,7 +563,9 @@ int quiescence(chess::Board& board, int ply, int alpha, int beta,
     std::chrono::steady_clock::time_point start, std::chrono::milliseconds budget,
     SearchDiagnostics* diag, bool allowChecks) {
 
-    if (std::chrono::steady_clock::now() - start >= budget) {
+    g_nodes.fetch_add(1, std::memory_order_relaxed);
+
+    if (timeUp(start, budget)) {
         if (diag) diag->timedOut = true;
         return evaluate(board);
     }
