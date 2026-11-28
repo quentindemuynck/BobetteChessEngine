@@ -22,10 +22,18 @@ namespace {
 // before quiet moves, and among captures, taking a big piece with a small
 // one sorts before taking a big piece with another big one. This is what
 // lets alpha-beta actually cut off branches early instead of only pruning
-// whatever the move generator happened to list last. `preferred`, if given
-// (the transposition table's remembered best move for this position), is
-// sorted ahead of everything else, since it already proved itself last time.
+// whatever the move generator happened to list last. Promotions get the
+// same "forcing move" treatment as captures (scored by the value of the
+// piece gained, plus whatever's captured along the way) — queening is just
+// as urgent as winning material.
 int moveOrderScore(const chess::Board& board, chess::Move move) {
+    if (move.typeOf() == chess::Move::PROMOTION) {
+        int score = piecevalues::PieceValue[move.promotionType()] * 10;
+        if (board.isCapture(move)) {
+            score += piecevalues::PieceValue[board.getCapturing<chess::PieceType>(move)] * 10;
+        }
+        return score + 1; // never 0: a promotion is always "forcing", never a plain quiet move
+    }
     if (!board.isCapture(move)) return 0;
     int victim = piecevalues::PieceValue[board.getCapturing<chess::PieceType>(move)];
     int attacker = piecevalues::PieceValue[board.at<chess::PieceType>(move.from())];
@@ -59,21 +67,67 @@ int orderJitter(std::uint64_t positionHash, chess::Move move) {
     return static_cast<int>(x % 8);
 }
 
-void orderMoves(const chess::Board& board, chess::Movelist& moves,
+// Ply-indexed "killer" moves and a [color][from][to] history table, both
+// thread-local (each Lazy SMP thread keeps its own — a fresh OS thread
+// starts with these zero-initialized, so nothing leaks between unrelated
+// findBestMove calls, and they naturally reset every new search). Neither
+// is ever used for correctness, only move ordering: a quiet move that
+// caused a beta cutoff before is tried early next time the same situation
+// comes up, which is what lets alpha-beta actually find those cutoffs
+// again quickly instead of re-discovering them move-by-move every time.
+constexpr int kMaxPly = 128;
+thread_local chess::Move g_killers[kMaxPly][2];
+thread_local int g_history[2][64][64];
+
+// Null-move pruning is unsound ("zugzwang") for a side with nothing but
+// pawns and a king left — those are exactly the endgames where doing
+// nothing can genuinely be your worst option, not a sign the position is
+// safe. Gate null-move on having at least one piece that isn't a pawn.
+bool hasNonPawnMaterial(const chess::Board& board, chess::Color color) {
+    return !(board.pieces(chess::PieceType::KNIGHT, color) |
+             board.pieces(chess::PieceType::BISHOP, color) |
+             board.pieces(chess::PieceType::ROOK, color) |
+             board.pieces(chess::PieceType::QUEEN, color))
+                .empty();
+}
+
+void orderMoves(const chess::Board& board, chess::Movelist& moves, int ply,
                  chess::Move preferred = chess::Move::NO_MOVE) {
     const int n = moves.size();
     const std::uint64_t hash = board.hash();
+    const chess::Color us = board.sideToMove();
+    const bool haveKillers = ply >= 0 && ply < kMaxPly;
+    const chess::Move killer0 = haveKillers ? g_killers[ply][0] : chess::Move::NO_MOVE;
+    const chess::Move killer1 = haveKillers ? g_killers[ply][1] : chess::Move::NO_MOVE;
+
+    // Tiers, highest first: the TT's remembered best move, then every
+    // capture/promotion ordered by MVV-LVA, then killer moves, then every
+    // other quiet move ordered by history score (with jitter breaking ties
+    // among moves history hasn't seen yet). Each tier's range is kept well
+    // clear of the one below it, so e.g. a bad capture never loses out to
+    // a quiet move with a big history score.
+    constexpr int kCaptureTier = 1'000'000;
+    constexpr int kKillerTier = 500'000;
 
     std::array<std::pair<int, chess::Move>, chess::constants::MAX_MOVES> scored{};
     for (int i = 0; i < n; ++i) {
         chess::Move m = moves[i];
-        const int base = moveOrderScore(board, m);
-        // Jitter only ever breaks ties among quiet moves (base == 0, every
-        // one of them identical otherwise) — it never touches the real
-        // MVV-LVA signal between two different captures.
-        const int s = (m == preferred) ? std::numeric_limits<int>::max()
-                     : base != 0        ? base
-                                         : orderJitter(hash, m);
+        int s;
+        if (m == preferred) {
+            s = std::numeric_limits<int>::max();
+        } else {
+            const int base = moveOrderScore(board, m);
+            if (base != 0) {
+                s = kCaptureTier + base;
+            } else if (haveKillers && m == killer0) {
+                s = kKillerTier + 1;
+            } else if (haveKillers && m == killer1) {
+                s = kKillerTier;
+            } else {
+                s = g_history[static_cast<int>(us)][m.from().index()][m.to().index()] * 8 +
+                    orderJitter(hash, m);
+            }
+        }
         scored[i] = { s, m };
     }
 
@@ -171,7 +225,7 @@ struct ThreadResult {
 void searchWorker(chess::Board board, chess::Movelist rootMoves, int maxDepth, int threadIndex,
                    std::chrono::steady_clock::time_point start, std::chrono::milliseconds budget,
                    ThreadResult& result, std::vector<MoveEval>* debugOut) {
-    orderMoves(board, rootMoves);
+    orderMoves(board, rootMoves, 0);
     if (rootMoves.size() > 1) {
         const std::size_t shift = static_cast<std::size_t>(threadIndex) % rootMoves.size();
         std::rotate(rootMoves.begin(), rootMoves.begin() + shift, rootMoves.end());
@@ -321,6 +375,8 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
         return evaluate(board);
     }
 
+    const bool inCheck = board.inCheck();
+
     const int originalAlpha = alpha;
     const std::uint64_t hash = board.hash();
     const TTEntry entry = probeTT(hash);
@@ -336,6 +392,26 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
         }
     }
 
+    // Null-move pruning: if we could hand the move straight back to the
+    // opponent and they *still* can't reach beta even with a shallower
+    // search, our actual move (whatever it is) is even better than that —
+    // this whole subtree isn't worth searching at full depth. Skipped in
+    // check (passing is illegal there anyway), near mate scores (a reduced
+    // search's score isn't trustworthy that close to a forced mate), and
+    // without non-pawn material (zugzwang: "doing nothing" can genuinely
+    // be the losing side's only good move in a bare king+pawn ending).
+    if (!inCheck && depth >= 3 && !isMateScore(beta) &&
+        hasNonPawnMaterial(board, board.sideToMove())) {
+        const int R = depth >= 6 ? 3 : 2;
+        board.makeNullMove();
+        int nullScore = -negamax(board, depth - 1 - R, ply + 1, -beta, -beta + 1, start, budget,
+                                  diag, nullptr);
+        board.unmakeNullMove();
+        if (nullScore >= beta) {
+            return beta;
+        }
+    }
+
     chess::Movelist moves;
     chess::movegen::legalmoves(moves, board);
 
@@ -345,19 +421,66 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
         // Distance-adjusted: a mate found closer to the root (smaller ply)
         // scores higher for the side delivering it, so the search prefers
         // the fastest mate, and the side getting mated prefers delaying it.
-        return board.inCheck() ? -(kMateScore - ply) : 0;
+        return inCheck ? -(kMateScore - ply) : 0;
     }
 
-    orderMoves(board, moves, ttMove);
+    orderMoves(board, moves, ply, ttMove);
 
     chess::Move bestMoveHere = moves.front();
     int best = -kInfinity;
+    int moveIndex = 0;
+
     for (chess::Move move : moves) {
+        const bool quiet = moveOrderScore(board, move) == 0;
         board.makeMove(move);
+        const bool givesCheck = board.inCheck();
+
         std::vector<chess::Move> childPv;
-        int score = -negamax(board, depth - 1, ply + 1, -beta, -alpha, start, budget, diag,
+        int score;
+
+        if (moveIndex == 0) {
+            // The expected-best move (TT move, or top of MVV-LVA otherwise)
+            // always gets a full window — every sibling below is compared
+            // against its exact score.
+            score = -negamax(board, depth - 1, ply + 1, -beta, -alpha, start, budget, diag,
                               pv ? &childPv : nullptr);
+        } else {
+            // Late move reductions: a quiet move tried this late, with
+            // decent move ordering already having tried the promising
+            // moves first, is unlikely to be the best one — search it
+            // shallower first and only pay for the full depth if it
+            // actually looks like it might matter. A move that gives check
+            // is never reduced: checks are forcing (the reply set shrinks to
+            // escapes), and a reduced search is exactly how a short forced
+            // mating sequence starting with a quiet check goes unnoticed.
+            const int reduction = (depth >= 3 && moveIndex >= 3 && quiet && !inCheck && !givesCheck) ? 1 : 0;
+
+            // Principal variation search: every non-principal move first
+            // gets a cheap null-window probe ("can this even beat alpha?")
+            // instead of a full-window search. Alpha-beta proves the exact
+            // same cutoffs either way when the probe fails, for a fraction
+            // of the cost; it only needs the expensive full-window
+            // re-search on the rare move that actually improves alpha.
+            score = -negamax(board, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha, start,
+                              budget, diag, nullptr);
+
+            if (score > alpha && reduction > 0) {
+                // The reduced search found something worth a second look —
+                // confirm it's real before trusting it, at full depth.
+                score = -negamax(board, depth - 1, ply + 1, -alpha - 1, -alpha, start, budget,
+                                  diag, nullptr);
+            }
+
+            if (score > alpha && score < beta) {
+                // Genuinely beat the null window: this could be the new
+                // best move, so it earns the real full-window search.
+                score = -negamax(board, depth - 1, ply + 1, -beta, -alpha, start, budget, diag,
+                                  pv ? &childPv : nullptr);
+            }
+        }
+
         board.unmakeMove(move);
+        ++moveIndex;
 
         if (score > best) {
             best = score;
@@ -374,6 +497,18 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
             // Beta cutoff: whoever moved us into this position already has a
             // better alternative elsewhere, so they'd never let the game
             // reach this branch — no point scoring the remaining siblings.
+            // A quiet move that pulled this off is worth remembering: as a
+            // killer (tried early next time this ply comes up) and in the
+            // history table (a standing bias toward this [from,to] whenever
+            // a concrete killer slot doesn't match).
+            if (quiet && ply < kMaxPly) {
+                if (g_killers[ply][0] != move) {
+                    g_killers[ply][1] = g_killers[ply][0];
+                    g_killers[ply][0] = move;
+                }
+                g_history[static_cast<int>(board.sideToMove())][move.from().index()]
+                         [move.to().index()] += depth * depth;
+            }
             break;
         }
     }
@@ -386,7 +521,7 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
 
 int quiescence(chess::Board& board, int ply, int alpha, int beta,
     std::chrono::steady_clock::time_point start, std::chrono::milliseconds budget,
-    SearchDiagnostics* diag) {
+    SearchDiagnostics* diag, bool allowChecks) {
 
     if (std::chrono::steady_clock::now() - start >= budget) {
         if (diag) diag->timedOut = true;
@@ -422,6 +557,18 @@ int quiescence(chess::Board& board, int ply, int alpha, int beta,
         for (chess::Move m : all) {
             if (board.isCapture(m) || m.typeOf() == chess::Move::PROMOTION) {
                 moves.add(m);
+                continue;
+            }
+            // A quiet move that gives check is just as forcing as a capture
+            // — the one extra ply this costs (allowChecks only holds at the
+            // first call from negamax, never recursively) is what catches a
+            // short mating sequence that a plain capture-only qsearch would
+            // stand-pat right past.
+            if (allowChecks) {
+                board.makeMove(m);
+                const bool checks = board.inCheck();
+                board.unmakeMove(m);
+                if (checks) moves.add(m);
             }
         }
     }
@@ -433,11 +580,11 @@ int quiescence(chess::Board& board, int ply, int alpha, int beta,
         return inCheck ? -(kMateScore - ply) : alpha;
     }
 
-    orderMoves(board, moves);
+    orderMoves(board, moves, ply);
 
     for (chess::Move move : moves) {
         board.makeMove(move);
-        int score = -quiescence(board, ply + 1, -beta, -alpha, start, budget, diag);
+        int score = -quiescence(board, ply + 1, -beta, -alpha, start, budget, diag, false);
         board.unmakeMove(move);
 
         if (score > alpha) {

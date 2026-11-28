@@ -72,8 +72,14 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
 /// captures — instead of evaluating mid-exchange. This is what `negamax`
 /// calls once `depth` reaches 0, so a position right after a capture isn't
 /// scored before seeing the recapture.
+///
+/// `allowChecks` additionally lets a single non-capturing checking move
+/// through at this ply (true only on the call from `negamax`; quiescence's
+/// own recursive calls always pass false, so this adds exactly one ply of
+/// "what if I just give check here" rather than letting checks chain
+/// unbounded).
 int quiescence(chess::Board& board, int ply, int alpha, int beta,
     std::chrono::steady_clock::time_point start, std::chrono::milliseconds budget,
-    SearchDiagnostics* diag = nullptr);
+    SearchDiagnostics* diag = nullptr, bool allowChecks = true);
 
 } // namespace engine
