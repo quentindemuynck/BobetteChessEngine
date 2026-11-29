@@ -92,6 +92,47 @@ bool hasNonPawnMaterial(const chess::Board& board, chess::Color color) {
                 .empty();
 }
 
+// Shared depth ceiling for every "this is too shallow a subtree to bother
+// with" static-pruning technique below (reverse futility, futility,
+// late-move pruning). Past this depth the margins/thresholds would have to
+// grow implausibly large to stay sound, at which point there's nothing left
+// to prune anyway — deep subtrees get cut down by null-move pruning and LMR
+// instead.
+constexpr int kMaxStaticPruneDepth = 8;
+
+// Reverse futility pruning margin, per ply of remaining depth: how far
+// above beta the static eval has to sit before "this node fails high
+// regardless of which move gets played" is trusted without searching any
+// move at all.
+constexpr int kRfpMarginPerDepth = 85;
+
+// Futility pruning margins, indexed by depth (index 0 unused — depth is
+// always >= 1 here, depth 0 already dispatched to quiescence earlier).
+// How much a quiet move's score could plausibly swing by, by the time
+// `depth` more plies have been searched — if even that optimistic a swing
+// can't reach alpha, the move isn't worth a full search just to confirm it.
+constexpr int kFutilityMargins[kMaxStaticPruneDepth + 1] = {
+    0, 100, 160, 220, 280, 340, 400, 460, 520,
+};
+
+// Late-move pruning: at shallow depth, once this many quiet moves have
+// already been tried this ply without raising alpha, the move ordering
+// (captures/promotions/killers/history first) makes it vanishingly likely
+// any further quiet move is the exception — skip the rest outright, no
+// search at all, not even a reduced one.
+int lateMoveThreshold(int depth) {
+    return 4 + depth * depth;
+}
+
+// Aspiration windows: once an iteration has a trustworthy prior score to
+// center on (depth >= this), start each root move's search with a narrow
+// window around it instead of the full -inf/+inf range, widening and
+// re-searching only on the rare move whose true score actually falls
+// outside that window. Shallower than this, there's no prior score worth
+// trusting yet, so the full window is used as before.
+constexpr int kAspirationMinDepth = 4;
+constexpr int kAspirationInitialDelta = 25;
+
 void orderMoves(const chess::Board& board, chess::Movelist& moves, int ply,
                  chess::Move preferred = chess::Move::NO_MOVE) {
     const int n = moves.size();
@@ -256,6 +297,12 @@ void searchWorker(chess::Board board, chess::Movelist rootMoves, int maxDepth, i
     int depthReached = 0;
     const bool wantPv = debugOut != nullptr || static_cast<bool>(onDepth);
 
+    // Centers each depth's aspiration window (see below) on the previous
+    // depth's result. 0 is a reasonable "no information yet" default — the
+    // shallow depths that would actually see it don't use the window
+    // anyway (see kAspirationMinDepth).
+    int prevScore = 0;
+
     for (int depth = 1; depth <= maxDepth; ++depth) {
         chess::Move bestMoveThisDepth = rootMoves.front();
         int bestScoreThisDepth{ -kInfinity };
@@ -273,11 +320,44 @@ void searchWorker(chess::Board board, chess::Movelist rootMoves, int maxDepth, i
             board.makeMove(move);
             SearchDiagnostics diag;
             std::vector<chess::Move> pv;
-            // Root moves always get a full, unconstrained window: every one of
-            // them has to be scored exactly, since bestMoveThisDepth is chosen
-            // by comparing these scores directly against each other.
-            int moveScore = -negamax(board, depth - 1, 1, -kInfinity, kInfinity, start, budget,
+
+            // Every root move still gets its own exact(-ish) score —
+            // bestMoveThisDepth picks among them by direct comparison, and
+            // the debug/PV trail below needs a real number, not just a
+            // bound. Aspiration windows don't change that, only how it's
+            // reached: once there's a trustworthy prior score to center on,
+            // starting alpha-beta with a narrow window around it lets it
+            // cut off far more than proving everything from -inf/+inf each
+            // time. A result landing ON the window's edge hasn't actually
+            // been bounded (only that the true score lies further out), so
+            // that side is widened and the same move re-searched — still on
+            // the board, nothing to redo — until the result lands strictly
+            // inside, at which point it's exact again.
+            int moveScore;
+            if (depth >= kAspirationMinDepth && !isMateScore(prevScore)) {
+                int delta = kAspirationInitialDelta;
+                int windowAlpha = prevScore - delta;
+                int windowBeta = prevScore + delta;
+
+                moveScore = -negamax(board, depth - 1, 1, -windowBeta, -windowAlpha, start,
+                                      budget, &diag, wantPv ? &pv : nullptr);
+
+                while ((moveScore <= windowAlpha || moveScore >= windowBeta) &&
+                       (windowAlpha > -kInfinity || windowBeta < kInfinity) &&
+                       !timeUp(start, budget)) {
+                    if (moveScore <= windowAlpha) windowAlpha = std::max(-kInfinity, windowAlpha - delta);
+                    if (moveScore >= windowBeta) windowBeta = std::min(kInfinity, windowBeta + delta);
+                    delta *= 4;
+                    moveScore = -negamax(board, depth - 1, 1, -windowBeta, -windowAlpha, start,
+                                          budget, &diag, wantPv ? &pv : nullptr);
+                }
+            } else {
+                // Too shallow for a trustworthy prior score yet (or that
+                // score was a mate score, which isn't a meaningful
+                // centipawn window center) — full window, same as always.
+                moveScore = -negamax(board, depth - 1, 1, -kInfinity, kInfinity, start, budget,
                                       &diag, wantPv ? &pv : nullptr);
+            }
 
             if (debugOut) {
                 // One-ply breakdown of this move alone (no reply considered), for
@@ -310,6 +390,7 @@ void searchWorker(chess::Board board, chess::Movelist rootMoves, int maxDepth, i
 
         bestMove = bestMoveThisDepth;
         depthReached = depth;
+        prevScore = bestScoreThisDepth;
         if (debugOut) *debugOut = std::move(evalsThisDepth);
 
         if (onDepth) {
@@ -432,6 +513,23 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
         }
     }
 
+    // Reverse futility pruning (a.k.a. static null-move pruning): if the
+    // static eval here already clears beta by more than `depth` plies of
+    // play could plausibly claw back, this node is going to fail high no
+    // matter which move gets played — skip searching any of them. Gated to
+    // shallow depth only (the margin needed to stay sound grows with depth)
+    // and away from mate scores, same reasoning as null-move pruning below.
+    int staticEval = 0;
+    bool haveStaticEval = false;
+    if (!inCheck && depth <= kMaxStaticPruneDepth && !isMateScore(beta)) {
+        staticEval = evaluate(board);
+        haveStaticEval = true;
+        const int rfpMargin = kRfpMarginPerDepth * depth;
+        if (staticEval - rfpMargin >= beta) {
+            return staticEval - rfpMargin;
+        }
+    }
+
     // Null-move pruning: if we could hand the move straight back to the
     // opponent and they *still* can't reach beta even with a shallower
     // search, our actual move (whatever it is) is even better than that —
@@ -471,7 +569,11 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
     int moveIndex = 0;
 
     for (chess::Move move : moves) {
-        const bool quiet = moveOrderScore(board, move) == 0;
+        // Equivalent to moveOrderScore(board, move) == 0 (orderMoves already
+        // computed that score for every move above) but without redoing the
+        // piece-value lookups: moveOrderScore is 0 exactly when a move is
+        // neither a capture nor a promotion.
+        const bool quiet = !board.isCapture(move) && move.typeOf() != chess::Move::PROMOTION;
         board.makeMove(move);
         const bool givesCheck = board.inCheck();
 
@@ -484,16 +586,38 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
             // against its exact score.
             score = -negamax(board, depth - 1, ply + 1, -beta, -alpha, start, budget, diag,
                               pv ? &childPv : nullptr);
+        } else if (haveStaticEval && quiet && !givesCheck && !isMateScore(alpha) &&
+                   (staticEval + kFutilityMargins[depth] <= alpha ||
+                    moveIndex >= lateMoveThreshold(depth))) {
+            // Futility pruning (first condition) / late-move pruning
+            // (second): at shallow depth, a quiet move that either can't
+            // plausibly reach alpha even with the most optimistic swing, or
+            // comes late enough in a well-ordered move list that it almost
+            // certainly won't be the exception, isn't worth searching at
+            // all — not even at reduced depth. Gated off near mate scores,
+            // where a flat centipawn margin doesn't mean anything.
+            board.unmakeMove(move);
+            ++moveIndex;
+            continue;
         } else {
             // Late move reductions: a quiet move tried this late, with
             // decent move ordering already having tried the promising
             // moves first, is unlikely to be the best one — search it
             // shallower first and only pay for the full depth if it
-            // actually looks like it might matter. A move that gives check
+            // actually looks like it might matter. Scales with both depth
+            // and how late the move is: the deeper the remaining search and
+            // the further down the (already-sorted) list a quiet move sits,
+            // the less a reduced look is risking. A move that gives check
             // is never reduced: checks are forcing (the reply set shrinks to
             // escapes), and a reduced search is exactly how a short forced
             // mating sequence starting with a quiet check goes unnoticed.
-            const int reduction = (depth >= 3 && moveIndex >= 3 && quiet && !inCheck && !givesCheck) ? 1 : 0;
+            int reduction = 0;
+            if (depth >= 3 && moveIndex >= 3 && quiet && !inCheck && !givesCheck) {
+                reduction = 1;
+                if (depth >= 6 && moveIndex >= 6) reduction += 1;
+                if (depth >= 10 && moveIndex >= 12) reduction += 1;
+            }
+            const int reducedDepth = std::max(0, depth - 1 - reduction);
 
             // Principal variation search: every non-principal move first
             // gets a cheap null-window probe ("can this even beat alpha?")
@@ -501,7 +625,7 @@ int negamax(chess::Board& board, int depth, int ply, int alpha, int beta,
             // same cutoffs either way when the probe fails, for a fraction
             // of the cost; it only needs the expensive full-window
             // re-search on the rare move that actually improves alpha.
-            score = -negamax(board, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha, start,
+            score = -negamax(board, reducedDepth, ply + 1, -alpha - 1, -alpha, start,
                               budget, diag, nullptr);
 
             if (score > alpha && reduction > 0) {
@@ -586,14 +710,17 @@ int quiescence(chess::Board& board, int ply, int alpha, int beta,
         // In check, "quiet" isn't meaningful — every legal reply matters,
         // since there may be no way out at all (checkmate).
         chess::movegen::legalmoves(moves, board);
-    } else {
-        // Captures alone aren't the whole story: a pawn push that promotes
-        // is just as forcing as a capture (it's a Move::PROMOTION whether
-        // or not it also captures), but MoveGenType::CAPTURE specifically
-        // skips non-capturing promotions (see generatePawnMoves — "Skip
-        // quiet promotions if we are only generating captures"). Without
-        // this, quiescence could stand-pat the instant before a pawn
-        // queens for free, since that push never even enters its search.
+    } else if (allowChecks) {
+        // allowChecks only holds at the first call from negamax, never
+        // recursively, so the full-movegen cost below is bounded to once
+        // per quiescence *entry*, not paid at every recursive node — unlike
+        // the plain-capture case right below, which is the overwhelming
+        // majority of quiescence calls and can't afford it. Needs every
+        // legal move (not just captures) to find the quiet ones that give
+        // check — a quiet move that gives check is just as forcing as a
+        // capture, and the one extra ply this costs is what catches a short
+        // mating sequence that a plain capture-only qsearch would stand-pat
+        // right past.
         chess::Movelist all;
         chess::movegen::legalmoves(all, board);
         for (chess::Move m : all) {
@@ -601,16 +728,32 @@ int quiescence(chess::Board& board, int ply, int alpha, int beta,
                 moves.add(m);
                 continue;
             }
-            // A quiet move that gives check is just as forcing as a capture
-            // — the one extra ply this costs (allowChecks only holds at the
-            // first call from negamax, never recursively) is what catches a
-            // short mating sequence that a plain capture-only qsearch would
-            // stand-pat right past.
-            if (allowChecks) {
-                board.makeMove(m);
-                const bool checks = board.inCheck();
-                board.unmakeMove(m);
-                if (checks) moves.add(m);
+            board.makeMove(m);
+            const bool checks = board.inCheck();
+            board.unmakeMove(m);
+            if (checks) moves.add(m);
+        }
+    } else {
+        // The common case: generating the full legal move list just to
+        // filter it down to captures was the single biggest cost in
+        // quiescence (this runs far more often than negamax itself does),
+        // since the quiet knight/bishop/rook/queen/king moves that make up
+        // most of a legal move list are generated only to be thrown away.
+        // CAPTURE mode generates captures directly — including capturing
+        // promotions — skipping all of that. The one thing it deliberately
+        // skips is non-capturing promotions (see generatePawnMoves: "Skip
+        // quiet promotions if we are only generating captures"), so those
+        // are picked up separately below, restricted to pawns only — still
+        // cheap, since restricting the piece mask skips generating quiet
+        // moves for every other piece type, which is the expensive part.
+        chess::movegen::legalmoves<chess::movegen::MoveGenType::CAPTURE>(moves, board);
+
+        chess::Movelist pawnMoves;
+        chess::movegen::legalmoves<chess::movegen::MoveGenType::ALL>(pawnMoves, board,
+                                                                       chess::PieceGenType::PAWN);
+        for (chess::Move m : pawnMoves) {
+            if (m.typeOf() == chess::Move::PROMOTION && !board.isCapture(m)) {
+                moves.add(m);
             }
         }
     }

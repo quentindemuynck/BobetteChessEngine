@@ -46,7 +46,6 @@ namespace engine {
         int material = 0;
         int positional = 0;
         int bonus = 0;
-        chess::Board workingBoard{ board };
 
         // Game phase: 1.0 with (close to) the full set of minors/majors still
         // on the board, fading toward 0.0 as material comes off. Standard
@@ -119,7 +118,7 @@ namespace engine {
             // above. Keep new per-color bonus terms down here, not up there.
 
             // preserve castling rights
-            if (workingBoard.castlingRights().has(color) || hasCastled(workingBoard, color))
+            if (board.castlingRights().has(color) || hasCastled(board, color))
             {
                 bonus += sign * bonuspoints::CASTLING_RIGHTS;
             }
@@ -153,7 +152,7 @@ namespace engine {
             // lines against the enemy king without touching your own
             // shield. Gated on having castled so this doesn't reward
             // random pawn pushes before the king has committed to a side.
-            if (hasCastled(workingBoard, color)) {
+            if (hasCastled(board, color)) {
                 const int kingFile = board.kingSq(color).index() % 8;
                 const bool kingOnKingside = kingFile >= 4;
 
@@ -169,6 +168,35 @@ namespace engine {
                         bonus += sign * bonuspoints::PAWN_STORM_PER_RANK * advancement;
                     }
                 }
+            }
+
+            // King safety: a hole in the pawn shield on the king's own file
+            // or either neighbor lets the opponent's rooks/queen straight at
+            // it, regardless of whether this side ever actually castled —
+            // the danger is about the king's current square, not its
+            // history. (A king that castled queenside and then had to run
+            // from b1 to a1 as its shield got stripped is exactly the
+            // pattern this is meant to catch; hasCastled() alone would have
+            // stopped applying the moment it stepped off c1/g1/c8/g8.)
+            // Scaled by phase: this is a middlegame danger (queens and
+            // rooks still on the board), not an endgame one.
+            {
+                const int kingFile = board.kingSq(color).index() % 8;
+                const int lo = std::max(0, kingFile - 1);
+                const int hi = std::min(7, kingFile + 1);
+                const chess::Bitboard enemyPawns = board.pieces(chess::PieceType::PAWN, ~color);
+
+                int shieldPenalty = 0;
+                for (int f = lo; f <= hi; ++f) {
+                    chess::Bitboard fileMask(static_cast<chess::File::underlying>(f));
+                    if (!(pawns & fileMask).empty()) continue; // shield pawn present on this file
+
+                    shieldPenalty += bonuspoints::KING_SHIELD_MISSING;
+                    if ((enemyPawns & fileMask).empty()) {
+                        shieldPenalty += bonuspoints::KING_OPEN_FILE;
+                    }
+                }
+                bonus += sign * static_cast<int>(shieldPenalty * phase);
             }
 
             chess::Bitboard rooks = board.pieces(chess::PieceType::ROOK, color);
@@ -229,6 +257,14 @@ namespace engine {
                 const chess::PieceType enemyType = board.at<chess::PieceType>(square);
                 const int enemyValue = piecevalues::PieceValue[enemyType];
 
+                // Cheap reject first: attackers() recomputes every attacker
+                // direction (pawns, knight, sliders, king) from scratch, so
+                // it's worth skipping entirely for the common case of a
+                // piece nothing of ours even touches — attacksByColor[color]
+                // already has that answer as a single bit test, built for
+                // free while visiting every piece above.
+                if (!attacksByColor[static_cast<int>(color)].check(sq)) continue;
+
                 const chess::Bitboard myAttackers = chess::attacks::attackers(board, color, square);
                 if (myAttackers.empty()) continue;
 
@@ -243,7 +279,11 @@ namespace engine {
 
                 if (cheapestAttackerValue >= enemyValue) continue; // not a "lower piece threatens higher" case
 
-                const chess::Bitboard theirDefenders = chess::attacks::attackers(board, opponent, square);
+                // Same shortcut for the defender side: no point calling
+                // attackers() again just to learn there are zero of them.
+                const chess::Bitboard theirDefenders = attacksByColor[static_cast<int>(opponent)].check(sq)
+                                                            ? chess::attacks::attackers(board, opponent, square)
+                                                            : chess::Bitboard{};
                 if (static_cast<int>(theirDefenders.count()) > myAttackers.count()) continue; // too well defended
 
                 const int valueDiff = enemyValue - cheapestAttackerValue;

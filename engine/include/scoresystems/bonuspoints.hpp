@@ -20,4 +20,16 @@ namespace engine::bonuspoints
 	// opposite the castled king — safe to push there since it's not
 	// exposing your own king, unlike pushing the shield in front of it.
 	const int PAWN_STORM_PER_RANK = 8;
+
+	// Per file among the king's own file and its two neighbors that has no
+	// pawn of the king's own color on it at all — a hole in the shield that
+	// enemy rooks/queens can get at the king through. Scaled by game phase:
+	// this is a middlegame danger (queens and rooks still on, a king hunt is
+	// actually possible), not an endgame one.
+	const int KING_SHIELD_MISSING = -16;
+
+	// Extra, on top of KING_SHIELD_MISSING, when that same file also has no
+	// pawn of either color — a fully open file is more dangerous than a
+	// half-open one (no pawn break can ever close it again).
+	const int KING_OPEN_FILE = -14;
 }
