@@ -4,149 +4,84 @@
 
 namespace engine::pst
 {
-    // All tables are written rank 1 (White's back rank) first, rank 8 last —
-    // matching this engine's square indexing (a1=0 ... h8=63) directly, so
-    // White looks these up as-is and Black uses index ^ 56 (vertical mirror).
+    // Texel-tuned (see tools/tuning/) against real Lichess game outcomes,
+    // starting from this engine's previous hand-picked tables. Same square
+    // indexing as before: a1=0 ... h8=63, White as-is, Black via idx^56.
 
     constexpr std::array<int, 64> PawnTable = {
-        // rank 1 (never occupied by a pawn, value irrelevant)
-         0,  0,  0,  0,  0,  0,  0,  0,
-        // rank 2 (start square: small bonus for center, penalty for d/e staying put)
-         5, 10, 10,-20,-20, 10, 10,  5,
-        // rank 3
-         5, -5,-10,  0,  0,-10, -5,  5,
-        // rank 4 (center push)
-         0,  0,  0, 20, 20,  0,  0,  0,
-        // rank 5
-         5,  5, 10, 25, 25, 10,  5,  5,
-        // rank 6
-        15, 15, 30, 45, 45, 30, 15, 15,
-        // rank 7 (about to promote)
-        75, 75, 75, 75, 75, 75, 75, 75,
-        // rank 8 (never occupied by a pawn, value irrelevant)
-         0,  0,  0,  0,  0,  0,  0,  0,
+           0,    0,    0,    0,    0,    0,    0,    0,
+         -17,  -19,  -24,  -33,  -15,  -17,  -11,  -26,
+         -19,  -19,  -14,  -16,  -11,  -16,   -9,  -26,
+         -16,  -13,  -15,   -7,   -2,  -18,  -20,  -24,
+          -2,   -3,  -12,  -10,    5,   -2,  -11,   -1,
+          37,   29,   41,   35,   30,   21,   13,   24,
+         105,  110,   77,   59,   80,   73,   75,   77,
+           0,    0,    0,    0,    0,    0,    0,    0,
     };
 
     constexpr std::array<int, 64> KnightTable = {
-        // rank 1
-        -50, -40, -30, -30, -30, -30, -40, -50,
-        // rank 2
-        -40, -20,   0,   0,   0,   0, -20, -40,
-        // rank 3
-        -30,   0,  10,  15,  15,  10,   0, -30,
-        // rank 4 (center: best squares for a knight)
-        -30,   5,  15,  20,  20,  15,   5, -30,
-        // rank 5
-        -30,   0,  15,  20,  20,  15,   0, -30,
-        // rank 6
-        -30,   5,  10,  15,  15,  10,   5, -30,
-        // rank 7
-        -40, -20,   0,   5,   5,   0, -20, -40,
-        // rank 8 (rim is dim)
-        -50, -40, -30, -30, -30, -30, -40, -50,
+         -54,  -39,  -31,  -40,  -21,  -17,  -43, -104,
+         -67,  -51,  -14,  -14,  -15,  -23,  -16,  -18,
+         -33,   -8,  -11,   10,   24,    1,   -2,  -17,
+         -32,   11,   17,    6,    8,   17,   18,    1,
+          19,    5,   25,   28,   18,   44,   19,   15,
+          -7,    4,   31,   32,   54,   33,   31,   22,
+          38,   25,   30,   43,   23,   57,    1,   23,
+        -144,  -26,   38,    6,   72,   -3,  -28,  -75,
     };
 
     constexpr std::array<int, 64> BishopTable = {
-        // rank 1
-        -20, -10, -10, -10, -10, -10, -10, -20,
-        // rank 2
-        -10,   5,   0,   0,   0,   0,   5, -10,
-        // rank 3
-        -10,  10,  10,  10,  10,  10,  10, -10,
-        // rank 4
-        -10,   0,  10,  10,  10,  10,   0, -10,
-        // rank 5
-        -10,   5,   5,  10,  10,   5,   5, -10,
-        // rank 6
-        -10,   0,   5,  10,  10,   5,   0, -10,
-        // rank 7
-        -10,   0,   0,   0,   0,   0,   0, -10,
-        // rank 8
-        -20, -10, -10, -10, -10, -10, -10, -20,
+         -25,   11,  -15,  -24,  -23,  -14,    3,  -58,
+           8,   -2,   14,  -12,   -9,  -10,   10,  -14,
+           2,    3,    6,    7,    1,    3,    3,   13,
+          -7,   14,   13,   14,   18,   13,    3,   19,
+          13,   -4,    2,   32,    8,   30,    4,  -13,
+          15,    6,   19,   30,   36,   27,   14,   25,
+          -4,  -16,   -1,    0,   27,    7,   27,   -4,
+         -22,  -10,   -6,    0,  -21,  -46,   15,  -69,
     };
 
     constexpr std::array<int, 64> RookTable = {
-        // rank 1 (small bonus toward the center files, for castled rooks)
-          0,   0,   0,   5,   5,   0,   0,   0,
-        // rank 2
-         -5,   0,   0,   0,   0,   0,   0,  -5,
-        // rank 3
-         -5,   0,   0,   0,   0,   0,   0,  -5,
-        // rank 4
-         -5,   0,   0,   0,   0,   0,   0,  -5,
-        // rank 5
-         -5,   0,   0,   0,   0,   0,   0,  -5,
-        // rank 6
-         -5,   0,   0,   0,   0,   0,   0,  -5,
-        // rank 7 ("rooks on the 7th")
-          5,  10,  10,  10,  10,  10,  10,   5,
-        // rank 8
-          0,   0,   0,   0,   0,   0,   0,   0,
+         -31,  -22,   -6,  -17,  -12,  -21,   -3,  -18,
+         -25,  -16,  -17,   -7,  -17,   -5,    5,   -3,
+         -21,  -14,    5,  -26,  -17,  -16,    5,  -18,
+          -7,   -2,   17,   -3,   -8,   -8,   -6,  -10,
+           9,   15,   19,   13,   12,   13,    8,    1,
+          27,   28,   26,   31,   27,   26,   30,   18,
+          11,   15,   30,   25,   33,   39,   24,    5,
+          12,    2,   18,   11,   -9,   16,    9,   24,
     };
 
-    // Deliberately much flatter than the other tables — a mild nudge, not a
-    // reason on its own to bring the queen out before the minor pieces.
     constexpr std::array<int, 64> QueenTable = {
-        // rank 1 (tiny penalty right on d1/e1 to not be the first move played)
-        -20, -10, -10,  -5,  -5, -10, -10, -20,
-        // rank 2
-        -10,   0,   5,   0,   0,   5,   0, -10,
-        // rank 3
-        -10,   5,   5,   5,   5,   5,   5, -10,
-        // rank 4
-         -5,   0,   5,   5,   5,   5,   0,  -5,
-        // rank 5
-         -5,   0,   5,   5,   5,   5,   0,  -5,
-        // rank 6
-        -10,   5,   5,   5,   5,   5,   5, -10,
-        // rank 7
-        -10,   0,   5,   0,   0,   5,   0, -10,
-        // rank 8
-        -20, -10, -10,  -5,  -5, -10, -10, -20,
+           0,  -45,  -31,  -20,  -27,  -32,   -8,  -16,
+         -14,    3,   -8,  -13,  -13,  -16,   -7,   28,
+          -3,   -9,  -17,   -8,   -9,   -9,    2,  -19,
+         -19,    8,    1,   -1,    0,   -2,   10,   10,
+         -13,    3,   18,   12,   22,   23,    9,   14,
+          15,   24,   14,   33,   41,   67,   42,   39,
+         -30,   -1,   49,   14,   51,   32,   38,   19,
+           2,    5,   46,  -19,   12,   24,   17,   -4,
     };
 
-    // Middlegame shape: stay on the back rank near the corners (castled),
-    // stay far away from the center. This is what should stop the engine
-    // from wandering its king out for no reason.
     constexpr std::array<int, 64> KingTable = {
-        // rank 1 (g1/c1-ish castled corners rewarded)
-         20,  30,  10,   0,   0,  10,  30,  20,
-        // rank 2
-         20,  20,   0,   0,   0,   0,  20,  20,
-        // rank 3
-        -10, -20, -20, -20, -20, -20, -20, -10,
-        // rank 4
-        -20, -30, -30, -40, -40, -30, -30, -20,
-        // rank 5
-        -30, -40, -40, -50, -50, -40, -40, -30,
-        // rank 6
-        -30, -40, -40, -50, -50, -40, -40, -30,
-        // rank 7
-        -30, -40, -40, -50, -50, -40, -40, -30,
-        // rank 8 (worst: dead center of the board)
-        -30, -40, -40, -50, -50, -40, -40, -30,
+          40,   48,   25,  -54,    8,  -36,   35,   42,
+           0,  -22,  -22,  -82,  -35,  -25,    3,   29,
+          58,  -41,  -37,  -61,  -84,  -44,  -29,  -50,
+          24,  -60, -119,   -4, -111,  -27,  -68,  -66,
+         -22,   24,   72, -144, -144, -106,  -48,  105,
+         119,  -96,  -55,  144,   13,  132,   46,   89,
+         119,   70, -106,  -65, -119,  132,  -63, -119,
+        -119,  132,  132, -144,  115,   58, -132, -119,
     };
 
-    // Endgame shape: the opposite instinct from KingTable. With few pieces
-    // left there's usually no attack to hide from, and the king becomes one
-    // of the strongest pieces on the board — it needs to be centralized to
-    // help push passed pawns and to take part in mating the enemy king.
     constexpr std::array<int, 64> EndgameKingTable = {
-        // rank 1 (corners are now the worst squares, not the best)
-        -50, -30, -30, -30, -30, -30, -30, -50,
-        // rank 2
-        -30, -30,   0,   0,   0,   0, -30, -30,
-        // rank 3
-        -30, -10,  20,  30,  30,  20, -10, -30,
-        // rank 4 (center: best squares for an endgame king)
-        -30, -10,  30,  40,  40,  30, -10, -30,
-        // rank 5
-        -30, -10,  30,  40,  40,  30, -10, -30,
-        // rank 6
-        -30, -10,  20,  30,  30,  20, -10, -30,
-        // rank 7
-        -30, -20, -10,   0,   0, -10, -20, -30,
-        // rank 8
-        -50, -40, -30, -20, -20, -30, -40, -50,
+         -56,  -57,  -48,  -28,  -58,  -30,  -60,  -87,
+          17,  -23,  -20,   -1,  -18,  -27,  -41,  -57,
+         -52,  -15,  -27,  -12,   -4,  -16,  -17,  -29,
+         -28,  -20,   15,   14,   15,   10,    9,   -9,
+          16,   18,    9,   48,   60,   27,   34,  -32,
+          -9,   22,   23,   17,   28,    8,   11,    4,
+          -5,  -26,   11,   26,   43,   29,   50,    7,
+         -41,   62,    8,   68,  -15,   37,   -4,  -39,
     };
 }

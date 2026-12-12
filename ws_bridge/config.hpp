@@ -15,7 +15,7 @@ struct Config {
     std::string authKeySource;           // where the key came from (safe to log)
     std::string identity = "bobette";    // stable: reuse it so games resume after restarts
     std::string name = "Bobette";
-    std::vector<std::string> modes = {"eagle","fast", "medium", "deep", "extreme", "magnus"};
+    std::vector<std::string> modes = {"eagle","fast", "medium", "deep", "extreme","wanton" , "magnus"};
 #ifdef _WIN32
     std::string caFile = "SYSTEM";       // Windows certificate store (trusted roots)
 #else

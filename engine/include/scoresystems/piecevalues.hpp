@@ -5,12 +5,14 @@
 
 namespace engine::piecevalues {
 
+    // Texel-tuned (see tools/tuning/) against real Lichess game outcomes,
+    // starting from this engine's previous hand-picked values.
     inline constexpr std::array<int, 6> PieceValue = {
         100,  // PAWN
-        320,  // KNIGHT
-        330,  // BISHOP
-        500,  // ROOK
-        900,  // QUEEN
+        261,  // KNIGHT
+        278,  // BISHOP
+        417,  // ROOK
+        772,  // QUEEN
         0     // KING (never captured)
     };
 

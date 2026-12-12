@@ -30,9 +30,13 @@ engine::TimeLimit timeLimitForMode(std::string_view mode) {
         limit.moveTime = 9900000ms;
         limit.depth = 10;
     }
-    else if (mode == "magnus") {
+    else if (mode == "wanton") {
         limit.moveTime = 9900000ms;
         limit.depth = 12;
+    }
+    else if (mode == "magnus") {
+        limit.moveTime = 9900000ms;
+        limit.depth = 14;
     }
     else {
         limit.moveTime = 1000ms; // unknown mode: sensible default
